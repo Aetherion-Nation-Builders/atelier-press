@@ -10,9 +10,10 @@ use super::{
     updates_ui,
 };
 
-mod clipboard;
+pub(crate) mod clipboard;
 mod commands;
 mod control;
+pub(crate) mod control_clipboard;
 pub(crate) mod file_dialogs;
 mod files;
 mod frame;
@@ -144,6 +145,7 @@ impl DesignApp {
             host_order_frame: None,
             control_input_frame: Default::default(),
             clipboard_guard_installed: false,
+            control_clipboard: Default::default(),
             story_editor: None,
             spelling_context: None,
             control_rx: None,
@@ -197,8 +199,10 @@ impl DesignApp {
             recovery_writing: false,
             egui_ctx: None,
             in_control: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            copying: None,
+            #[cfg(target_arch = "wasm32")]
             object_clip_text: None,
-            object_clip_change: None,
             ime_marked: None,
             input_source: None,
             ime_discard: false,
