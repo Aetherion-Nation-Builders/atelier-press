@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use designcraft_doc::{
-    DataField, DataFieldKind, DataSource, Delimiter, Document, ItemId, MergeOptions, Page, Placeholder, PlaceholderAnchor, PlaceholderRole,
-    Selection, SourceStatus, SpreadRef, StoryId,
+    DataField, DataFieldKind, DataSource, Delimiter, DelimiterOrigin, Document, ItemId, MergeOptions, Page, Placeholder, PlaceholderAnchor,
+    PlaceholderRole, Selection, SourceStatus, SpreadRef, StoryId,
 };
 use designcraft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
@@ -104,16 +104,22 @@ fn source_file(src: &DataSource, document: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn source_update(s: &mut Session, _p: &Value) -> Result<Value> {
-    let (path, name, delimiter, sheet) = {
+    let (path, name, delimiter, resniff, sheet) = {
         let st = s.doc()?;
         let src = st.doc.data_merge.sources.first().ok_or_else(|| bad("data.source.update", "select a data source"))?;
         let path = src.path.clone().ok_or_else(|| bad("data.source.update", "this source has no file to update"))?;
         let at =
             crate::io::document_path(&path, st.path.as_deref().map(Path::new)).map_err(|why| bad("data.source.update", format!("{path}: {why}")))?;
-        (at.to_string_lossy().into_owned(), src.name.clone(), src.delimiter, src.sheet.clone())
+        let resniff = src.delimiter_origin == DelimiterOrigin::Legacy
+            && src.delimiter == Delimiter::Comma
+            && src.fields.len() == 1
+            && src.fields.first().is_some_and(|f| f.name.contains(['\t', ';']))
+            && !fill::doc_references_any_field(&st.doc, &src.fields);
+        let delimiter = if resniff { None } else { Some(src.delimiter) };
+        (at.to_string_lossy().into_owned(), src.name.clone(), delimiter, resniff, src.sheet.clone())
     };
     let bytes = read_path(&path).map_err(|e| bad("data.source.update", e))?;
-    let table = parse_file(&bytes, &name, Some(delimiter), sheet.as_deref()).map_err(|e| bad("data.source.update", e))?;
+    let table = parse_file(&bytes, &name, delimiter, sheet.as_deref()).map_err(|e| bad("data.source.update", e))?;
     let report = json!({
         "fields": field_pairs(&table.fields),
         "records": table.rows.len(),
@@ -125,6 +131,9 @@ fn source_update(s: &mut Session, _p: &Value) -> Result<Value> {
         src.rows = table.rows;
         src.warnings = table.warnings;
         src.delimiter = table.delimiter;
+        if resniff {
+            src.delimiter_origin = DelimiterOrigin::Detected;
+        }
         src.fingerprint = fingerprint_of(Path::new(&path));
         src.status = SourceStatus::Ok;
         Ok(report)
@@ -147,8 +156,27 @@ fn fields_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(src) = st.doc.data_merge.sources.first() else {
         return Ok(json!([]));
     };
-    let placeholders = st.doc.data_merge.placeholders.clone();
-    Ok(fields_json(&src.fields, |name| placeholders.iter().filter(|ph| ph.field == name).count()))
+    let doc = st.preview_stash.as_deref().unwrap_or(st.doc.as_ref());
+    let placeholders = &doc.data_merge.placeholders;
+    let mut marker_counts = std::collections::HashMap::<String, usize>::new();
+    for (story_id, story) in &doc.stories {
+        // The generated endnote frame repeats note text already counted in its owning story.
+        if Some(*story_id) == doc.endnote_story {
+            continue;
+        }
+        for (start, end, name) in fill::find_markers(&story.text) {
+            // A bound placeholder already accounts for its marker in the usage count.
+            let covered = placeholders.iter().any(|ph| {
+                matches!((&ph.role, &ph.anchor), (PlaceholderRole::Text | PlaceholderRole::Image, PlaceholderAnchor::Text { story, start: a, end: b })
+                    if story == story_id && start < *b && end > *a)
+            });
+            if !covered {
+                *marker_counts.entry(name).or_default() += 1;
+            }
+        }
+        fill::count_nested_markers(story, &mut marker_counts, 0);
+    }
+    Ok(fields_json(&src.fields, |name| placeholders.iter().filter(|ph| ph.field == name).count() + marker_counts.get(name).copied().unwrap_or(0)))
 }
 
 fn placeholder_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -237,8 +265,8 @@ fn merge_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         validate(&options).map_err(|e| bad("data.merge", e))?;
         let selected =
             select_records(table.rows.len(), &options.records, options.one, &options.range, options.limit).map_err(|e| bad("data.merge", e))?;
-        if options.per_page == "multiple" && (st.doc.settings.facing_pages || st.doc.page_count() != 1) {
-            return Err(bad("data.merge", "multiple records on a page need one page with facing pages off"));
+        if options.per_page == "multiple" && st.doc.page_count() != 1 {
+            return Err(bad("data.merge", "multiple records on a page need a document with one page"));
         }
         let doc_dir = st.path.as_deref().and_then(parent_dir);
         let src = (*st.doc).clone();
@@ -259,8 +287,8 @@ fn merge_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     // so this template edit does not push an undo step. The fingerprint stays the last read.
     if let Some(status) = linked_status {
         remember_source_status(s, status);
-        set_source_status(&mut merged, status);
     }
+    merged.data_merge.sources.clear();
     merged.data_merge.placeholders.clear();
     merged.title = format!("{} merged", src.title);
     let pages = merged.page_count();
@@ -270,6 +298,10 @@ fn merge_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let records = selected.len();
     let missing_json: Vec<Value> = missing.iter().map(|m| json!({"record": m.record, "field": m.field, "path": m.path})).collect();
     s.add_document(DocState::new(merged, None));
+    // The merged document opens on its first spread: left to the fresh default view, the canvas
+    // centres wherever that view puts it, which lands past spread 0 on a multi-spread result
+    // (#3049).
+    s.ui_requests.push(crate::UiRequest::View { params: json!({"showSpread": designcraft_doc::SpreadRef::Doc(0)}) });
     Ok(json!({
         "records": records,
         "pages": pages,
@@ -306,6 +338,15 @@ fn copy_records(dst: &mut Document, src: &Document, table: &Table, selected: &[u
     for (k, &idx) in selected.iter().skip(1).enumerate() {
         let maps = append_copy(dst, src, first_new + k * n, &dst_starts, &src_starts)?;
         fill_at(dst, table, idx, sources, &maps, sink);
+    }
+    // The guides last: they hold the template's coordinates, and a page that moves while a later
+    // page settles to its size would carry them along.
+    for k in 0..rest {
+        for i in 0..n {
+            if let Some(pg) = src.page(i) {
+                assign_guides(dst, loc_of(dst, &dst_starts, (first_new + k * n).saturating_add(i)), pg);
+            }
+        }
     }
     Ok(())
 }
@@ -379,9 +420,15 @@ fn tile_records(dst: &mut Document, src: &Document, table: &Table, selected: &[u
             for i in 1..plan.pages {
                 assign_page(dst, loc_of(dst, &starts, i), &pg);
             }
+            for i in 1..plan.pages {
+                assign_guides(dst, loc_of(dst, &starts, i), &pg);
+            }
         }
     }
     let starts = spread_starts(dst);
+    // With facing pages a page sits left or right in its spread, so each copy also moves by
+    // where its page is in its spread.
+    let src_x = src.page(0).map(|p| p.x).unwrap_or(0.0);
     for hit in plan.hits {
         let Some(&idx) = selected.get(hit.index) else { continue };
         if hit.index == 0 && hit.page == 0 && hit.col == 0 && hit.row == 0 {
@@ -389,11 +436,12 @@ fn tile_records(dst: &mut Document, src: &Document, table: &Table, selected: &[u
             fill_at(dst, table, idx, sources, &maps, sink);
             continue;
         }
-        let Some((dsi, _)) = loc_of(dst, &starts, hit.page) else { continue };
+        let Some((dsi, dpi)) = loc_of(dst, &starts, hit.page) else { continue };
+        let dst_x = dst.spreads.get(dsi).and_then(|s| s.pages.get(dpi)).map(|p| p.x).unwrap_or(0.0);
         let mut maps = Maps::default();
         for id in &ids {
             let Some(it) = src.item(*id) else { continue };
-            copy_item(dst, src, it, SpreadRef::Doc(dsi), Vec2::new(hit.dx, hit.dy), &mut maps)?;
+            copy_item(dst, src, it, SpreadRef::Doc(dsi), Vec2::new(hit.dx + dst_x - src_x, hit.dy), &mut maps)?;
         }
         fill_at(dst, table, idx, sources, &maps, sink);
     }
@@ -456,7 +504,6 @@ fn assign_page(dst: &mut Document, loc: Option<(usize, usize)>, from: &Page) {
     let sp = Arc::make_mut(sp);
     let Some(p) = sp.pages.get_mut(pi) else { return };
     let size_changed = (p.width - from.width).abs() > 0.01 || (p.height - from.height).abs() > 0.01;
-    p.guides = from.guides.clone();
     p.parent = from.parent;
     p.margins = from.margins;
     p.columns = p.columns_from(from);
@@ -465,6 +512,14 @@ fn assign_page(dst: &mut Document, loc: Option<(usize, usize)>, from: &Page) {
     p.height = from.height;
     if size_changed {
         sp.relayout();
+    }
+}
+
+fn assign_guides(dst: &mut Document, loc: Option<(usize, usize)>, from: &Page) {
+    let Some((si, pi)) = loc else { return };
+    let Some(sp) = dst.spreads.get_mut(si) else { return };
+    if let Some(p) = Arc::make_mut(sp).pages.get_mut(pi) {
+        p.guides = from.guides.clone();
     }
 }
 
@@ -734,6 +789,7 @@ fn read_source(p: &Value) -> std::result::Result<(DataSource, Value), String> {
         relative_path: None,
         name,
         delimiter: table.delimiter,
+        delimiter_origin: if delimiter.is_some() { DelimiterOrigin::Explicit } else { DelimiterOrigin::Detected },
         sheet,
         fields: table.fields,
         rows: table.rows,
